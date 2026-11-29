@@ -65,4 +65,21 @@ public sealed class CliProviderTests
             AgentDefs("""{ "provider": "mock", "model": "default", "access": "admin" }""")));
         Assert.Contains("unknown access", e.Message);
     }
+
+    [Fact]
+    public void SoftwareFactoryExampleLoadsWithReadOnlyReviewersAndNoBypass()
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples", "software-factory");
+        var pkg = AgentPackage.Load(Path.GetFullPath(dir));
+
+        Assert.True(pkg.IsCreatable(pkg.Agents["factory"]));
+        Assert.Equal(["architect", "security_architect", "engineer", "frontend", "appsec_tester"], pkg.Prompts["factory_main"].Tools.Select(t => t.Name));
+        foreach (var reviewer in new[] { "architect", "security_architect", "appsec_tester" })
+            Assert.Equal("read", pkg.Models[pkg.Prompts[reviewer].Model].Access);
+        foreach (var builder in new[] { "engineer", "frontend" })
+            Assert.Equal("edit", pkg.Models[pkg.Prompts[builder].Model].Access);
+        // The role that writes code is never the provider that security tests it.
+        Assert.NotEqual(pkg.Models["engineer"].Provider, pkg.Models["appsec_tester"].Provider);
+        Assert.All(pkg.Models.Values.Where(m => CliProvider.AgentKinds.Contains(m.Provider)), m => Assert.EndsWith("workspace", m.WorkDir));
+    }
 }
