@@ -1,0 +1,6 @@
+{
+  "name": "software-factory",
+  "version": "0.1.0",
+  "keywords": ["standardagent"],
+  "standardagent": { "entryAgents": ["factory"] }
+}
