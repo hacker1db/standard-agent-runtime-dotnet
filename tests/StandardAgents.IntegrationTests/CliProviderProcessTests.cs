@@ -25,7 +25,7 @@ public sealed class CliProviderProcessTests : IDisposable
 
         Assert.Equal("hi there", r.Text);
         var args = _cli.Args();
-        Assert.Equal(["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+        Assert.Equal(["-p", "--output-format", "json", "--no-session-persistence", "--tools", "", "--strict-mcp-config",
             "--setting-sources", "", "--system-prompt", "be brief", "--model", "sonnet"], args);
         Assert.Equal("[user]\nhello\n\n[assistant]\n", _cli.Stdin());
     }
@@ -133,6 +133,111 @@ public sealed class CliProviderProcessTests : IDisposable
         Assert.NotEqual(Path.GetFullPath(Path.GetTempPath()).TrimEnd('/'), cwd.TrimEnd('/'));
         Assert.Equal("drwx------", _cli.Mode());
         Assert.False(Directory.Exists(cwd), "work dir must be deleted after the call");
+    }
+
+    static string AgyJson(string text, string status = "SUCCESS") =>
+        new JsonObject { ["status"] = status, ["response"] = text }.ToJsonString();
+
+    ModelRequest AgentRequest(string provider, string access, string? workDir = null) => new(
+        new ModelDef("m", provider, "default", null, null, [], workDir ?? _cli.Dir, access),
+        [new ChatMessage("system", "be brief"), new ChatMessage("user", "hello")],
+        [new ToolSpec("calc", "adds", new JsonObject { ["type"] = "object" })],
+        "auto");
+
+    [Fact]
+    public async Task AgyChatModePassesThePromptAttachedAndRunsInPlanModeSandboxed()
+    {
+        _cli.Reply(AgyJson("hi from agy\n"));
+        var r = await _cli.Provider("agy-cli").CompleteAsync(Request("agy-cli", model: "gemini-4-neon-low"), CancellationToken.None);
+
+        Assert.Equal("hi from agy", r.Text);
+        var args = _cli.Args();
+        Assert.StartsWith("-p=be brief", args[0]);
+        Assert.Contains("--output-format\njson\n--mode\nplan\n--sandbox\n--print-timeout\n600s\n--model\ngemini-4-neon-low", string.Join("\n", args));
+        Assert.Equal("", _cli.Stdin());
+        Assert.StartsWith("sa-cli-", Path.GetFileName(_cli.Cwd()));
+        Assert.False(Directory.Exists(_cli.Cwd()), "work dir must be deleted after the call");
+    }
+
+    [Fact]
+    public async Task AgyNonSuccessStatusFails()
+    {
+        _cli.Reply(AgyJson("quota exhausted", status: "ERROR"));
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => _cli.Provider("agy-cli").CompleteAsync(Request("agy-cli"), CancellationToken.None));
+        Assert.Contains("quota exhausted", e.Message);
+    }
+
+    [Theory]
+    [InlineData("read", "plan")]
+    [InlineData("edit", "acceptEdits")]
+    public async Task ClaudeAgentModeKeepsTheCliToolsAndRunsInTheWorkDir(string access, string permissionMode)
+    {
+        _cli.Reply(FakeCli.ClaudeJson("""{"tool_calls":[{"name":"calc","arguments":{}}]}"""));
+        var r = await _cli.Provider("claude-agent").CompleteAsync(AgentRequest("claude-agent", access), CancellationToken.None);
+
+        Assert.Empty(r.ToolCalls);
+        Assert.Contains("tool_calls", r.Text);
+        var args = _cli.Args();
+        Assert.Equal(["-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", permissionMode,
+            "--append-system-prompt", "be brief"], args);
+        Assert.DoesNotContain("--tools", args);
+        Assert.DoesNotContain(args, a => a.Contains("dangerously", StringComparison.Ordinal));
+        Assert.Equal(Path.GetFileName(_cli.Dir), Path.GetFileName(_cli.Cwd()));  // macOS resolves /var to /private/var
+        Assert.True(Directory.Exists(_cli.Dir), "agent mode must not delete the work dir");
+    }
+
+    [Theory]
+    [InlineData("read", "read-only")]
+    [InlineData("edit", "workspace-write")]
+    public async Task CodexAgentModeSetsTheSandboxFromAccess(string access, string sandbox)
+    {
+        _cli.Reply("done");
+        var r = await _cli.Provider("codex-agent").CompleteAsync(AgentRequest("codex-agent", access), CancellationToken.None);
+
+        Assert.Equal("done", r.Text);
+        var args = _cli.Args();
+        Assert.Equal(["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", sandbox], args[..5]);
+        Assert.DoesNotContain(args, a => a.Contains("dangerously", StringComparison.Ordinal));
+        Assert.Equal(Path.GetFileName(_cli.Dir), Path.GetFileName(_cli.Cwd()));  // macOS resolves /var to /private/var
+        Assert.DoesNotContain("# Reply format (mandatory)", _cli.Stdin());
+    }
+
+    [Theory]
+    [InlineData("read", "plan")]
+    [InlineData("edit", "accept-edits")]
+    public async Task AgyAgentModeSetsTheModeFromAccess(string access, string mode)
+    {
+        _cli.Reply(AgyJson("done"));
+        var r = await _cli.Provider("agy-agent").CompleteAsync(AgentRequest("agy-agent", access), CancellationToken.None);
+
+        Assert.Equal("done", r.Text);
+        Assert.Contains($"--mode\n{mode}\n--sandbox", string.Join("\n", _cli.Args()));
+        Assert.Equal(Path.GetFileName(_cli.Dir), Path.GetFileName(_cli.Cwd()));  // macOS resolves /var to /private/var
+    }
+
+    [Fact]
+    public async Task ClaudeEventListOutputUsesTheLastResultEvent()
+    {
+        _cli.Reply($$"""[{"type":"system","subtype":"init"},{"type":"assistant"},{{FakeCli.ClaudeJson("final answer")}}]""");
+        var r = await _cli.Provider("claude-agent").CompleteAsync(AgentRequest("claude-agent", "read"), CancellationToken.None);
+        Assert.Equal("final answer", r.Text);
+    }
+
+    [Fact]
+    public async Task ClaudeEventListWithoutAResultFails()
+    {
+        _cli.Reply("""[{"type":"system","subtype":"init"}]""");
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => _cli.Provider("claude-agent").CompleteAsync(AgentRequest("claude-agent", "read"), CancellationToken.None));
+        Assert.Contains("no `result` event", e.Message);
+    }
+
+    [Fact]
+    public async Task AgentModeFailsWhenTheWorkDirIsMissing()
+    {
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => _cli.Provider("claude-agent")
+            .CompleteAsync(AgentRequest("claude-agent", "read", Path.Combine(_cli.Dir, "nope")), CancellationToken.None));
+        Assert.Contains("does not exist", e.Message);
+        Assert.Equal(0, _cli.Calls);
     }
 
     [Fact]
