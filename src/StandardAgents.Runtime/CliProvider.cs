@@ -21,7 +21,8 @@ namespace StandardAgents.Runtime;
 public sealed class CliProvider : IProvider
 {
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(600);
-    static readonly string[] RemovedEnv = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+    static readonly string[] RemovedEnv = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        "AGENT_RUNTIME_TOKEN"];  // the runtime's own bearer token must never reach a CLI that runs tools
 
     readonly string _kind;
     readonly string _bin;

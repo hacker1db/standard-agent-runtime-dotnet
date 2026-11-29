@@ -149,6 +149,15 @@ orchestrates (which agent runs, loops, state, UI) and takes the final text as th
   `workDir` and of the logged in profile (for Claude, the profile named by `CLAUDE_CONFIG_DIR`).
 - Permission bypass flags (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)
   are never passed. What the CLI may do beyond `access` is decided by that CLI's own settings.
+- Trust boundary: `workDir` must be a directory you trust. In agent mode the CLI loads that
+  directory's own configuration (for example `.claude/settings.json` hooks, `.mcp.json`, `AGENTS.md`),
+  which can run commands or change what the agent does even at `access: "read"`. `read` limits
+  what the model may do through the CLI's permission mode or sandbox; it does not make an untrusted
+  repository safe to open. Do not point agent mode at a checkout of code you have not reviewed.
+- The CLI inherits the runtime's environment minus the API key variables and `AGENT_RUNTIME_TOKEN`.
+  Any other secret in the runtime's environment is visible to the agent's tools, so start the runtime
+  from a clean environment.
 - Antigravity takes the prompt as an argument, so a very long conversation can exceed the
-  operating system's argument size limit.
+  operating system's argument size limit, and other local users can read it in the process list
+  while it runs. Do not use the Antigravity providers on a shared host or with secrets in the conversation.
 - `SA_AGY_BIN` overrides the Antigravity executable.

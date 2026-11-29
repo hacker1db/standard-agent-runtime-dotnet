@@ -232,6 +232,21 @@ public sealed class CliProviderProcessTests : IDisposable
     }
 
     [Fact]
+    public async Task TheRuntimeTokenIsNotPassedToAnAgentModeCli()
+    {
+        const string var = "AGENT_RUNTIME_TOKEN";
+        var before = Environment.GetEnvironmentVariable(var);
+        Environment.SetEnvironmentVariable(var, "runtime-token-should-not-leak");
+        try
+        {
+            _cli.Reply("done");
+            await _cli.Provider("codex-agent").CompleteAsync(AgentRequest("codex-agent", "edit"), CancellationToken.None);
+        }
+        finally { Environment.SetEnvironmentVariable(var, before); }
+        Assert.False(_cli.Env().ContainsKey(var), "AGENT_RUNTIME_TOKEN reached the CLI");
+    }
+
+    [Fact]
     public async Task AgentModeFailsWhenTheWorkDirIsMissing()
     {
         var e = await Assert.ThrowsAsync<InvalidOperationException>(() => _cli.Provider("claude-agent")
