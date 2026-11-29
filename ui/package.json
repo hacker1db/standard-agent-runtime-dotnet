@@ -9,16 +9,16 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@standardagents/client": "0.45.10",
-    "@standardagents/react": "0.45.10",
-    "react": "18.3.1",
-    "react-dom": "18.3.1"
+    "@standardagents/client": "0.45.13",
+    "@standardagents/react": "0.45.13",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@types/react": "18.3.31",
-    "@types/react-dom": "18.3.7",
-    "@vitejs/plugin-react": "4.7.0",
-    "typescript": "5.9.3",
-    "vite": "5.4.21"
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.8"
   }
 }
