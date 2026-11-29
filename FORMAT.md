@@ -112,6 +112,7 @@ The web UI (`ui/`, built on `@standardagents/react`) is served by the runtime at
 |---|---|---|
 | `claude-cli` | `claude -p --output-format json --tools "" --strict-mcp-config --no-session-persistence --setting-sources "" --system-prompt <sys> [--model M]`, transcript on stdin, reads `.result` | your Claude Code login (Pro/Max) |
 | `codex-cli` | `codex exec --skip-git-repo-check --ephemeral --sandbox read-only --color never -o <tmp> [-m M] -`, prompt on stdin, reads `<tmp>` | your Codex/ChatGPT login |
+| `agy-cli` | `agy -p=<prompt> --output-format json --mode plan --sandbox --print-timeout <N>s [--model M]`, reads `.response` (fails unless `.status` is `SUCCESS`) | your Antigravity login |
 
 `model: "default"` omits the model flag. The child process gets `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT` removed and
@@ -124,3 +125,30 @@ Only the vendors' official CLIs are invoked in their documented headless modes; 
 read or replayed.
 `SA_CLAUDE_BIN` / `SA_CODEX_BIN` override the executable. `serve` refuses a non-loopback bind for
 a package with a CLI-backed model unless `--allow-remote` is given.
+
+### Agent mode (extension, not in the spec)
+
+Chat mode above turns the CLI's own tools off. Agent mode does the opposite: one model call is
+one complete headless CLI run with the CLI's own tools, skills, and MCP servers. The runtime
+orchestrates (which agent runs, loops, state, UI) and takes the final text as the answer.
+
+| provider | Runs (in `workDir`) | `access: "read"` (default) | `access: "edit"` |
+|---|---|---|---|
+| `claude-agent` | `claude -p --output-format json --no-session-persistence --permission-mode <mode> --append-system-prompt <sys> [--model M]`, transcript on stdin | `plan` | `acceptEdits` |
+| `codex-agent` | `codex exec --skip-git-repo-check --ephemeral --sandbox <mode> --color never -o <tmp> [-m M] -` | `read-only` | `workspace-write` |
+| `agy-agent` | `agy -p=<prompt> --output-format json --mode <mode> --sandbox --print-timeout <N>s [--model M]` | `plan` | `accept-edits` |
+
+```jsonc
+"models": { "coder": { "provider": "claude-agent", "model": "default",
+                       "workDir": "../my-repo", "access": "edit", "fallbacks": ["coder_codex"] } }
+```
+
+- `workDir` is required, is resolved against the package directory, and must exist when the model runs.
+- A prompt whose model is an agent mode provider may not list `tools`: the CLI runs its own.
+- The CLI keeps its own settings, so it loads the instruction files, skills, and MCP servers of
+  `workDir` and of the logged in profile (for Claude, the profile named by `CLAUDE_CONFIG_DIR`).
+- Permission bypass flags (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)
+  are never passed. What the CLI may do beyond `access` is decided by that CLI's own settings.
+- Antigravity takes the prompt as an argument, so a very long conversation can exceed the
+  operating system's argument size limit.
+- `SA_AGY_BIN` overrides the Antigravity executable.

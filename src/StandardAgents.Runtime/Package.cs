@@ -4,7 +4,10 @@ using System.Text.RegularExpressions;
 
 namespace StandardAgents.Runtime;
 
-public sealed record ModelDef(string Name, string Provider, string Model, string? BaseUrl, string? ApiKeyEnv, List<string> Fallbacks);
+/// <param name="WorkDir">Agent mode providers only: the directory the CLI works in (absolute after load).</param>
+/// <param name="Access">Agent mode providers only: <c>read</c> (default) or <c>edit</c>.</param>
+public sealed record ModelDef(string Name, string Provider, string Model, string? BaseUrl, string? ApiKeyEnv, List<string> Fallbacks,
+    string? WorkDir = null, string Access = "read");
 
 public sealed record PromptToolRef(string Name, bool IncludeTextResponse, string? InitUserMessageProperty, Dictionary<string, string>? Env = null);
 
@@ -66,7 +69,8 @@ public sealed class AgentPackage
         };
         foreach (var (k, v) in Obj(root, "models"))
             p.Models[k] = new ModelDef(Str(v, "name") ?? k, Str(v, "provider") ?? "openai", Str(v, "model") ?? k,
-                Str(v, "baseUrl"), Str(v, "apiKeyEnv"), StrList(v, "fallbacks"));
+                Str(v, "baseUrl"), Str(v, "apiKeyEnv"), StrList(v, "fallbacks"),
+                Str(v, "workDir") is { Length: > 0 } w ? Path.GetFullPath(Path.Combine(dir, w)) : null, Str(v, "access") ?? "read");
         foreach (var (k, v) in Obj(root, "tools"))
             p.Tools[k] = new ToolDef(k, Str(v, "description") ?? "", v["args"]?.DeepClone().AsObject() ?? new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
                 v["command"] is JsonArray c ? c.Select(n => n!.GetValue<string>()).ToList() : null, Str(v, "builtin"));
@@ -116,6 +120,14 @@ public sealed class AgentPackage
             foreach (var t in pr.Tools)
                 if (!Tools.ContainsKey(t.Name) && !Prompts.ContainsKey(t.Name))
                     throw new PackageLoadException($"prompt '{pr.Name}' references unknown tool '{t.Name}'");
+        }
+        foreach (var m in Models.Values)
+        {
+            if (m.Access is not ("read" or "edit")) throw new PackageLoadException($"model '{m.Name}' has unknown access '{m.Access}' (use read or edit)");
+            if (!CliProvider.AgentKinds.Contains(m.Provider)) continue;
+            if (m.WorkDir is null) throw new PackageLoadException($"model '{m.Name}' uses agent mode provider '{m.Provider}' and needs a workDir");
+            if (Prompts.Values.FirstOrDefault(pr => pr.Model == m.Name && pr.Tools.Count > 0) is { } withTools)
+                throw new PackageLoadException($"prompt '{withTools.Name}' lists tools but its model '{m.Name}' uses agent mode provider '{m.Provider}', which runs the CLI's own tools");
         }
         foreach (var m in Models.Values)
             if (m.ApiKeyEnv == "AGENT_RUNTIME_TOKEN") throw new PackageLoadException($"model '{m.Name}' may not use AGENT_RUNTIME_TOKEN as apiKeyEnv");

@@ -8,7 +8,7 @@ A .NET 10 (LTS) runtime for the Standard Agent Specification v0.2.0 that loads t
 
 | Project | Purpose |
 |---|---|
-| `src/StandardAgents.Runtime` | Package loader (includes, cycle detection, validation), `{{VAR}}` interpolation, `openai`, `mock`, `claude-cli` and `codex-cli` providers, SQLite store (threads, messages, queue, KV), step loop, tools |
+| `src/StandardAgents.Runtime` | Package loader (includes, cycle detection, validation), `{{VAR}}` interpolation, `openai`, `mock`, chat mode (`claude-cli`, `codex-cli`, `agy-cli`) and agent mode (`claude-agent`, `codex-agent`, `agy-agent`) subscription providers, SQLite store (threads, messages, queue, KV), step loop, tools |
 | `src/StandardAgents.Cli` | `serve`, `chat`, and `run` commands, plus the `/api` HTTP surface (`Api.cs`) |
 | `ui/` | Web chat UI built on `@standardagents/react`, served at `/` with `serve --ui ui/dist` |
 | `examples/demo-agent/` | Demo package: `ops_helper` (Ollama), `ops_helper_claude` / `ops_helper_codex` (subscription CLIs), `echo_bot` (mock) |
@@ -119,7 +119,8 @@ Built-in safeguards:
 - Each call runs in a fresh, empty, owner-only (0700) temp directory that is deleted afterwards, so the CLI cannot pick up an `AGENTS.md`, `CLAUDE.md`, or settings file planted in a shared directory.
 - Claude's own tools are off. Codex runs in its `read-only` sandbox, which blocks writes and network access but still lets it **read** any file your user can read, so only use `codex-cli` with packages and prompts you trust. This runtime executes the package's tools itself.
 - Arguments go through `ArgumentList` (no shell); each call has a 600 s timeout.
-- `serve` refuses a non-loopback `--host` when the package has a `claude-cli` or `codex-cli` model, unless you pass `--allow-remote`.
+- `agy-cli` runs Antigravity the same way (`agy -p=<prompt> --mode plan --sandbox`), and the agent mode providers run each CLI as a whole agent with its own tools in a `workDir`; see "Agent mode" in [`FORMAT.md`](FORMAT.md).
+- `serve` refuses a non-loopback `--host` when the package has any subscription CLI model, unless you pass `--allow-remote`.
 - On loopback, `serve` generates a random bearer token per run unless `AGENT_RUNTIME_TOKEN` is set, and rejects requests whose `Host` or `Origin` is not a loopback name, so a web page cannot reach the API through DNS rebinding.
 - `SA_CLAUDE_BIN` / `SA_CODEX_BIN` override the executable path (tests use this to substitute a fake).
 

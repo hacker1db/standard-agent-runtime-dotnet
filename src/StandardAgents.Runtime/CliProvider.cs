@@ -9,28 +9,34 @@ namespace StandardAgents.Runtime;
 /// <summary>
 /// Subscription-backed providers (extension, not in the spec): drive the official, locally
 /// logged-in CLIs headlessly. <c>claude-cli</c> runs <c>claude -p</c>; <c>codex-cli</c> runs
-/// <c>codex exec</c>. API-key env vars are removed so the CLI bills the subscription. The CLIs'
-/// own tools are disabled / sandboxed read-only; this runtime executes tools via a JSON reply
-/// protocol embedded in the prompt. No tokens are read or replayed.
+/// <c>codex exec</c>; <c>agy-cli</c> runs <c>agy -p</c>. API-key env vars are removed so the CLI
+/// bills the subscription. No tokens are read or replayed.
+/// <para>Chat mode (<c>*-cli</c>): the CLI's own tools are disabled or sandboxed read-only in an
+/// empty private directory; this runtime executes tools via a JSON reply protocol in the prompt.</para>
+/// <para>Agent mode (<c>*-agent</c>): one call is one complete headless CLI run with the CLI's own
+/// tools, skills, and MCP servers, in the model's <c>workDir</c>, at its <c>access</c> level
+/// (<c>read</c> or <c>edit</c>). The runtime offers no tools of its own and takes the final text.
+/// Permission bypass flags are never passed.</para>
 /// </summary>
 public sealed class CliProvider : IProvider
 {
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(600);
-    static readonly string[] RemovedEnv = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+    static readonly string[] RemovedEnv = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
 
     readonly string _kind;
     readonly string _bin;
     readonly TimeSpan _timeout;
 
-    /// <param name="kind"><c>claude-cli</c> or <c>codex-cli</c>.</param>
-    /// <param name="bin">CLI executable. Defaults to <c>SA_CLAUDE_BIN</c> / <c>SA_CODEX_BIN</c>, then <c>claude</c> / <c>codex</c> on PATH.</param>
+    /// <param name="kind">One of <see cref="Kinds"/>.</param>
+    /// <param name="bin">CLI executable. Defaults to <c>SA_CLAUDE_BIN</c> / <c>SA_CODEX_BIN</c> / <c>SA_AGY_BIN</c>, then <c>claude</c> / <c>codex</c> / <c>agy</c> on PATH.</param>
     /// <param name="timeout">Per-call timeout. Defaults to <see cref="DefaultTimeout"/>.</param>
     public CliProvider(string kind, string? bin = null, TimeSpan? timeout = null)
     {
         var (envVar, fallback) = kind switch
         {
-            "claude-cli" => ("SA_CLAUDE_BIN", "claude"),
-            "codex-cli" => ("SA_CODEX_BIN", "codex"),
+            "claude-cli" or "claude-agent" => ("SA_CLAUDE_BIN", "claude"),
+            "codex-cli" or "codex-agent" => ("SA_CODEX_BIN", "codex"),
+            "agy-cli" or "agy-agent" => ("SA_AGY_BIN", "agy"),
             _ => throw new NotSupportedException($"unknown cli provider {kind}"),
         };
         _kind = kind;
@@ -39,15 +45,41 @@ public sealed class CliProvider : IProvider
     }
 
     /// <summary>Provider names that run a local, logged-in subscription CLI.</summary>
-    public static readonly IReadOnlySet<string> Kinds = new HashSet<string> { "claude-cli", "codex-cli" };
+    public static readonly IReadOnlySet<string> Kinds = new HashSet<string> { "claude-cli", "codex-cli", "agy-cli", "claude-agent", "codex-agent", "agy-agent" };
+
+    /// <summary>Provider names that run the CLI as a whole agent, with its own tools, in a working directory.</summary>
+    public static readonly IReadOnlySet<string> AgentKinds = new HashSet<string> { "claude-agent", "codex-agent", "agy-agent" };
 
     public async Task<ModelResponse> CompleteAsync(ModelRequest req, CancellationToken ct)
     {
+        if (AgentKinds.Contains(_kind))
+        {
+            var (sys, convo) = Render(req with { Tools = [] });
+            var dir = AgentWorkDir(req.Model);
+            var edit = req.Model.Access == "edit";
+            var final = _kind switch
+            {
+                "claude-agent" => await ClaudeAsync(req.Model, ["--permission-mode", edit ? "acceptEdits" : "plan", "--append-system-prompt", sys], convo, dir, ct),
+                "codex-agent" => await CodexAsync(req.Model, edit ? "workspace-write" : "read-only", $"{sys}\n\n{convo}", dir, ct),
+                _ => await AgyAsync(req.Model, edit ? "accept-edits" : "plan", $"{sys}\n\n{convo}", dir, ct),
+            };
+            return new ModelResponse(final.Trim(), []);
+        }
         var (system, transcript) = Render(req);
-        var text = _kind == "claude-cli"
-            ? await ClaudeAsync(req.Model, system, transcript, ct)
-            : await CodexAsync(req.Model, $"{system}\n\n{transcript}", ct);
+        var text = _kind switch
+        {
+            "claude-cli" => await ClaudeAsync(req.Model, ["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--system-prompt", system], transcript, null, ct),
+            "codex-cli" => await CodexAsync(req.Model, "read-only", $"{system}\n\n{transcript}", null, ct),
+            _ => await AgyAsync(req.Model, "plan", $"{system}\n\n{transcript}", null, ct),
+        };
         return ParseReply(text, req.Tools.Count > 0);
+    }
+
+    static DirectoryInfo AgentWorkDir(ModelDef model)
+    {
+        if (model.WorkDir is null) throw new InvalidOperationException($"model '{model.Name}' needs a workDir for agent mode");
+        var dir = new DirectoryInfo(model.WorkDir);
+        return dir.Exists ? dir : throw new InvalidOperationException($"workDir '{model.WorkDir}' of model '{model.Name}' does not exist");
     }
 
     /// <summary>System prompt (with tool protocol) and a plain-text transcript.</summary>
@@ -186,33 +218,39 @@ public sealed class CliProvider : IProvider
         }
     }
 
-    async Task<string> ClaudeAsync(ModelDef model, string system, string transcript, CancellationToken ct)
+    /// <param name="agentDir">Agent mode working directory; null runs in a fresh private directory that is deleted afterwards.</param>
+    async Task<string> ClaudeAsync(ModelDef model, string[] modeArgs, string transcript, DirectoryInfo? agentDir, CancellationToken ct)
     {
-        var workDir = PrivateWorkDir();
+        var workDir = agentDir ?? PrivateWorkDir();
         string output;
         try
         {
             var psi = BaseStart(workDir);
-            foreach (var a in new[] { "-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "", "--system-prompt", system })
+            foreach (var a in (string[])["-p", "--output-format", "json", "--no-session-persistence", .. modeArgs])
                 psi.ArgumentList.Add(a);
             if (model.Model != "default") { psi.ArgumentList.Add("--model"); psi.ArgumentList.Add(model.Model); }
             output = await RunAsync(psi, transcript, ct);
         }
-        finally { TryDelete(workDir); }
+        finally { if (agentDir is null) TryDelete(workDir); }
         JsonNode? v;
         try { v = JsonNode.Parse(output.Trim()); } catch (JsonException e) { throw new InvalidOperationException("claude returned non-JSON", e); }
+        // With some settings the CLI prints the whole event list; the final answer is its last `result` event.
+        if (v is JsonArray events)
+            v = events.LastOrDefault(n => n is JsonObject o && o["type"] is JsonValue ty && ty.GetValueKind() == JsonValueKind.String && ty.GetValue<string>() == "result")
+                ?? throw new InvalidOperationException("claude output has no `result` event");
+        if (v is not JsonObject) throw new InvalidOperationException("claude output missing `result`");
         if (v?["is_error"] is JsonValue err && err.GetValueKind() == JsonValueKind.True)
             throw new InvalidOperationException($"claude error: {v["result"]?.ToJsonString()}");
         return v?["result"] is JsonValue r && r.GetValueKind() == JsonValueKind.String ? r.GetValue<string>()
             : throw new InvalidOperationException("claude output missing `result`");
     }
 
-    async Task<string> CodexAsync(ModelDef model, string prompt, CancellationToken ct)
+    async Task<string> CodexAsync(ModelDef model, string sandbox, string prompt, DirectoryInfo? agentDir, CancellationToken ct)
     {
-        var workDir = PrivateWorkDir();
-        var outFile = Path.Combine(workDir.FullName, "final-message.txt");
-        var psi = BaseStart(workDir);
-        foreach (var a in new[] { "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--color", "never", "-o", outFile })
+        var scratch = PrivateWorkDir();
+        var outFile = Path.Combine(scratch.FullName, "final-message.txt");
+        var psi = BaseStart(agentDir ?? scratch);
+        foreach (var a in new[] { "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", sandbox, "--color", "never", "-o", outFile })
             psi.ArgumentList.Add(a);
         if (model.Model != "default") { psi.ArgumentList.Add("-m"); psi.ArgumentList.Add(model.Model); }
         psi.ArgumentList.Add("-");
@@ -222,6 +260,32 @@ public sealed class CliProvider : IProvider
             try { return await File.ReadAllTextAsync(outFile, ct); }
             catch (IOException e) { throw new InvalidOperationException("codex produced no final message", e); }
         }
-        finally { TryDelete(workDir); }
+        finally { TryDelete(scratch); }
+    }
+
+    /// <summary>
+    /// Antigravity takes the prompt attached to <c>-p=</c> (it does not read it from stdin) and has no
+    /// flag that turns its tools off, so chat mode runs it in <c>plan</c> mode, sandboxed, in an empty directory.
+    /// </summary>
+    async Task<string> AgyAsync(ModelDef model, string mode, string prompt, DirectoryInfo? agentDir, CancellationToken ct)
+    {
+        var workDir = agentDir ?? PrivateWorkDir();
+        string output;
+        try
+        {
+            var psi = BaseStart(workDir);
+            foreach (var a in new[] { "-p=" + prompt, "--output-format", "json", "--mode", mode, "--sandbox",
+                "--print-timeout", ((int)_timeout.TotalSeconds).ToString(CultureInfo.InvariantCulture) + "s" })
+                psi.ArgumentList.Add(a);
+            if (model.Model != "default") { psi.ArgumentList.Add("--model"); psi.ArgumentList.Add(model.Model); }
+            output = await RunAsync(psi, "", ct);
+        }
+        finally { if (agentDir is null) TryDelete(workDir); }
+        JsonNode? v;
+        try { v = JsonNode.Parse(output.Trim()); } catch (JsonException e) { throw new InvalidOperationException("agy returned non-JSON", e); }
+        if (v?["status"] is not JsonValue st || st.GetValueKind() != JsonValueKind.String || st.GetValue<string>() != "SUCCESS")
+            throw new InvalidOperationException($"agy error: {v?["status"]?.ToJsonString() ?? "no status"} {v?["response"]?.ToJsonString()}");
+        return v["response"] is JsonValue r && r.GetValueKind() == JsonValueKind.String ? r.GetValue<string>()
+            : throw new InvalidOperationException("agy output missing `response`");
     }
 }

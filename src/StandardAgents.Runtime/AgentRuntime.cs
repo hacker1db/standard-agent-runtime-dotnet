@@ -33,6 +33,10 @@ public sealed class AgentRuntime(AgentPackage package, Store store, HttpClient? 
         ["openai"] = new OpenAiProvider(http ?? new HttpClient { Timeout = TimeSpan.FromMinutes(5) }),
         ["claude-cli"] = new CliProvider("claude-cli"),
         ["codex-cli"] = new CliProvider("codex-cli"),
+        ["agy-cli"] = new CliProvider("agy-cli"),
+        ["claude-agent"] = new CliProvider("claude-agent"),
+        ["codex-agent"] = new CliProvider("codex-agent"),
+        ["agy-agent"] = new CliProvider("agy-agent"),
     };
 
     public AgentPackage Package => package;
